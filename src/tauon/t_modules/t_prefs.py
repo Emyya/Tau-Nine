@@ -447,6 +447,8 @@ class Prefs:
 	bg_flips = set()
 	use_tray: bool = False
 	tray_show_title: bool = False
+	# Tabbed settings window, one page at a time (the pre-v10 layout)
+	classic_settings: bool = True
 	drag_to_unpin: bool = True
 	enable_remote: bool = False
 

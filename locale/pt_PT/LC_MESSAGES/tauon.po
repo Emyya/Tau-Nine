@@ -7803,3 +7803,15 @@ msgstr "Falha ao carregar o login do TIDAL. Tente fazer login novamente"
 
 #~ msgid "Toggle Milkdrop Auto"
 #~ msgstr "Alternar Milkdrop Automático"
+
+msgid "Function"
+msgstr "Função"
+
+msgid "Tracklist"
+msgstr "Lista de Faixas"
+
+msgid "Classic settings window"
+msgstr "Janela de definições clássica"
+
+msgid "Tabs with one page at a time"
+msgstr "Separadores com uma página de cada vez"

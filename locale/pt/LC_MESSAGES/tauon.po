@@ -8509,3 +8509,15 @@ msgstr ""
 
 #~ msgid "Add total duration to folder title"
 #~ msgstr "Adicionar duração total ao título da pasta"
+
+msgid "Function"
+msgstr "Função"
+
+msgid "Tracklist"
+msgstr "Lista de Faixas"
+
+msgid "Classic settings window"
+msgstr "Janela de definições clássica"
+
+msgid "Tabs with one page at a time"
+msgstr "Separadores com uma página de cada vez"

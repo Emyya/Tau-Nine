@@ -29980,7 +29980,7 @@ class SettingsRows:
 
 	def row(self, h: int, divider: bool = True) -> tuple[int, int, int, int]:
 		rect = (self.x, self.y, self.w, h)
-		if divider:
+		if divider and not self.over.settings_classic:
 			self.over.ddt.rect(
 				(self.x, self.y, self.w, max(1, round(1 * self.scale))),
 				self.over.settings_divider_colour(self.over.ddt.text_background_colour))
@@ -30391,6 +30391,9 @@ class Over:
 
 		self.settings_groups = self.build_settings_groups()
 		self.settings_keywords = self.build_settings_keywords()
+		# Classic window: tab label -> (group key, section key) pages
+		self.settings_tabs = self.build_settings_tabs()
+		self.settings_tab_active = 0
 		# Searchable menu items, gathered on the first search after opening
 		self.settings_menu_entries: list[tuple[str, SettingsEntry]] | None = None
 		# (query, index size, matches) of the last search, so typing stays cheap
@@ -32976,7 +32979,230 @@ class Over:
 		return self.settings_groups[0]
 
 	def settings_group_accent(self, group: SettingsGroup) -> ColourRGBA:
+		if self.settings_classic:
+			# One theme-driven accent instead of a hue per group
+			return self.settings_readable_colour(self.colours.toggle_box_on, self.colours.box_background, 3.0)
 		return self.settings_readable_colour(group.hue, self.colours.box_background, 3.0)
+
+	@property
+	def settings_classic(self) -> bool:
+		return bool(self.prefs.classic_settings)
+
+	def build_settings_tabs(self) -> list[tuple[str, list[tuple[str, str]]]]:
+		"""Classic window pages, named like the v9 tabs, holding the v13 sections."""
+		return [
+			(_("Function"), [
+				("audio", "playback"), ("library", "imports"), ("system", "files"),
+				("system", "input"), ("system", "diagnostics")]),
+			(_("Audio"), [
+				("audio", "output"), ("audio", "replaygain"), ("audio", "eq"), ("audio", "cache")]),
+			(_("Tracklist"), [("library", "playlists"), ("library", "artists")]),
+			(_("Theme"), [("appearance", "theme")]),
+			(_("Window"), [("appearance", "window"), ("appearance", "tray"), ("appearance", "layouts")]),
+			(_("View"), [("appearance", "elsewhere")]),
+			(_("Transcode"), [("library", "transcode"), ("library", "sync")]),
+			(_("Lyrics"), [("library", "lyrics")]),
+			(_("Accounts"), [
+				("connect", "services"), ("connect", "account"), ("connect", "scrobbling"), ("connect", "sharing")]),
+			(_("Stats"), [("library", "stats"), ("library", "chart")]),
+			(_("About"), [("system", "about")]),
+		]
+
+	def draw_classic_check(self, x: int, y: int, h: int, *, has_hint: bool, active: bool, disabled: bool) -> None:
+		"""The v9 check square, placed to line up with a row's title."""
+		s = self.gui.scale
+		colours = self.colours
+		border = round(2 * s)
+		gap = round(2 * s)
+		inner = round(6 * s)
+		full = border * 2 + gap * 2 + inner
+		by = y + round(7 * s) if has_hint else y + (h - full) // 2
+		self.ddt.rect_a((x, by), (full, full), colours.box_check_border)
+		well = self.settings_surface(colours.box_button_background, 14)
+		if disabled:
+			# Fainter well; alpha_mod sets alpha outright, so blend towards the box instead
+			well = alpha_blend(alpha_mod(well, 90), colours.box_background)
+		self.ddt.rect_a((x + border, by + border), (gap * 2 + inner, gap * 2 + inner), well)
+		if active:
+			mark = alpha_mod(colours.toggle_box_on, 120) if disabled else colours.toggle_box_on
+			self.ddt.rect_a((x + border + gap, by + border + gap), (inner, inner), mark)
+
+	def render_settings_tab(self, index: int, x: int, y: int, w: int) -> int:
+		"""Draw one classic tab's sections stacked from y; returns the height."""
+		s = self.gui.scale
+		ddt = self.ddt
+		colours = self.colours
+		label, pages = self.settings_tabs[index]
+		accent = self.settings_page_accent()
+		heading_h = round(24 * s)
+		gap = round(14 * s)
+		yy = y
+		drawn = False
+		for group_key, section_key in pages:
+			group = self.settings_group(group_key)
+			section = next((sec for sec in group.sections if sec.key == section_key), None)
+			if section is None:
+				continue
+			if section.shown is not None and not section.shown():
+				self.settings_section_offsets.pop((group.key, section.key), None)
+				continue
+			# Same keys as the grouped view, so change tracking still lines up
+			self.settings_track_group = group.key
+			self.settings_track_section = section.title
+			self.settings_track_section_key = section.key
+			self.settings_section_offsets[(group.key, section.key)] = yy - self.settings_doc_origin
+			top = yy
+			ddt.text_background_colour = colours.box_background
+			if section.card and section.title != label:
+				ddt.text((x + round(2 * s), yy + round(2 * s)), section.title, colours.box_text_label, 13, bg=colours.box_background)
+				yy += heading_h
+			rows = SettingsRows(self, x, yy, w, accent)
+			section.body(rows)
+			ddt.text_background_colour = colours.box_background
+			if not rows.height and not section.card:
+				yy = top
+				continue
+			yy += rows.height + gap
+			drawn = True
+		return max(0, yy - gap - y) if drawn else 0
+
+	def render_settings_classic(self) -> None:
+		"""The pre-v10 settings window: a tab column and one page at a time."""
+		gui = self.gui
+		inp = self.inp
+		ddt = self.ddt
+		colours = self.colours
+		s = gui.scale
+
+		if inp.key_esc_press:
+			self.close()
+			return
+
+		tab_count = len(self.settings_tabs)
+		tab_height = round(24 * s)
+		tab_width = round(115 * s)
+		side_width = tab_width
+		header_height = 0
+		per_row = 6
+		top_mode = self.window_size[0] < 700 * s
+		if top_mode:
+			# Narrow window: tabs move to rows across the top
+			tab_width = round(90 * s)
+			side_width = 0
+			header_height = tab_height * math.ceil(tab_count / per_row)
+
+		content_w = min(round(545 * s), max(round(300 * s), self.window_size[0] - side_width - round(20 * s)))
+		content_h = max(round(275 * s), min(round(400 * s), self.window_size[1] - header_height - round(60 * s)))
+		full_w = content_w + side_width
+		full_h = content_h + header_height
+		x = int(self.window_size[0] / 2) - int(full_w / 2)
+		y = int(self.window_size[1] / 2) - int(full_h / 2)
+		self.box_x = x
+		self.box_y = y
+		self.w = full_w
+		self.h = full_h
+
+		if self.click and gui.message_box:
+			if not self.coll(self.tauon.message_box.get_rect()):
+				gui.message_box = False
+			else:
+				inp.mouse_click = True
+				self.click = False
+
+		ddt.rect((x - 5 * s, y - 5 * s, full_w + 10 * s, full_h + 10 * s), colours.box_border)
+		ddt.rect_a((x, y), (full_w, full_h), colours.box_background)
+		self.begin_settings_text_inputs()
+
+		# Tabs
+		tab_bg = colours.sys_tab_bg
+		tab_text = rgb_add_hls(tab_bg, 0, 0.3, -0.15)
+		if is_light(tab_bg):
+			hue, _light, sat = colorsys.rgb_to_hls(tab_bg.r / 255, tab_bg.g / 255, tab_bg.b / 255)
+			red, green, blue = colorsys.hls_to_rgb(hue, 0.1, sat)
+			tab_text = ColourRGBA(round(red * 255), round(green * 255), round(blue * 255), 255)
+		tab_over = alpha_mod(rgb_add_hls(tab_bg, 0, 0.5, 0), 13)
+		if top_mode:
+			ddt.rect_a((x, y), (full_w, header_height), tab_bg)
+		else:
+			ddt.rect_a((x, y), (tab_width, full_h), tab_bg)
+
+		for index, (label, _pages) in enumerate(self.settings_tabs):
+			if top_mode:
+				box = (x + (index % per_row) * tab_width, y + (index // per_row) * tab_height, tab_width, tab_height)
+			else:
+				box = (x, y + index * tab_height, tab_width, tab_height)
+			hit = (box[0], box[1], box[2], box[3] - 1)
+			self.fields.add(hit)
+			if self.click and self.coll(hit) and index != self.settings_tab_active:
+				self.settings_tab_active = index
+				self.settings_content_scroll = 0
+				self.tauon.smooth_scroll.reset_motion("settings content")
+				gui.request_frame()
+			active = index == self.settings_tab_active
+			bg = colours.sys_tab_hl if active else tab_bg
+			ddt.rect(box, bg)
+			if self.coll(hit):
+				ddt.rect(box, tab_over)
+			ddt.text_background_colour = bg
+			text_colour = alpha_blend(colours.tab_text_active, bg) if active else tab_text
+			ddt.text((box[0] + tab_width // 2, box[1] + round(4 * s), 2), label, text_colour, 212 if top_mode else 213)
+
+		# Page, drawn to a texture so it can scroll inside the box
+		content_x = x + side_width
+		body_y = y + header_height
+		view_rect = (content_x, body_y, content_w, content_h)
+		scrollbar_w = round(8 * s)
+		pad = round(12 * s)
+		doc_x = content_x + pad
+		doc_w = content_w - pad * 2 - scrollbar_w
+
+		texture = self.ensure_settings_texture((max(1, int(self.window_size[0])), max(1, int(self.window_size[1]))))
+		current_target = sdl3.get_render_target(self.renderer)
+		sdl3.set_render_target(self.renderer, texture)
+		if self.settings_needs_survey:
+			self.survey_settings(doc_x, doc_w)
+		sdl3.set_render_draw_color(self.renderer, 0, 0, 0, 0)
+		sdl3.render_clear(self.renderer)
+
+		max_scroll = self.sync_settings_content_scroll(view_rect, self.settings_doc_height)
+		doc_origin = body_y + pad - round(self.settings_content_scroll)
+		self.settings_doc_origin = doc_origin
+		base_coll = self.coll
+		self.settings_clip = view_rect
+		self.coll = lambda rect: base_coll(rect) and coll_point(inp.mouse_position, view_rect)
+		ddt.text_background_colour = colours.box_background
+		try:
+			doc_h = self.render_settings_tab(self.settings_tab_active, doc_x, doc_origin, doc_w)
+		finally:
+			self.coll = base_coll
+			self.settings_clip = None
+		self.settings_doc_height = doc_h + pad * 2
+
+		sdl3.set_render_target(self.renderer, current_target)
+		# A control on the page can close the window or drop the texture mid-frame
+		if self.settings_doc_texture is texture:
+			src_rect = sdl3.FRect(view_rect[0], view_rect[1], view_rect[2], view_rect[3])
+			sdl3.render_texture(self.renderer, texture, src_rect, src_rect)
+		else:
+			gui.request_frame()
+
+		if max_scroll > 0:
+			self.settings_content_scroll = self.settings_content_scroll_bar.draw(
+				content_x + content_w - scrollbar_w - round(2 * s),
+				body_y + round(2 * s),
+				scrollbar_w,
+				content_h - round(4 * s),
+				self.settings_content_scroll,
+				max_scroll,
+				click=self.click,
+				extend_field=round(4 * s),
+				light_background=self.settings_background_is_light(colours.box_background),
+			)
+
+		self.finish_settings_text_inputs()
+		self.click = False
+		self.right_click = False
+		ddt.text_background_colour = colours.box_background
 
 	def settings_page_accent(self, group_key: str | None = None) -> ColourRGBA:
 		return self.settings_group_accent(self.settings_group(group_key))
@@ -33029,8 +33255,11 @@ class Over:
 		control_w: int,
 		top_aligned: bool = False,
 		flash: bool = True,
+		*,
+		lead_w: int = 0,
 	) -> None:
 		"""Draw a row's label block: title, restart badge and hint."""
+		# lead_w leaves room on the left for a leading control (classic check square)
 		s = self.gui.scale
 		ddt = self.ddt
 		colours = self.colours
@@ -33042,7 +33271,7 @@ class Over:
 			ddt.rect((x, y + max(1, round(1 * s)), w, h - max(1, round(1 * s))), bg)
 			self.gui.request_frame()
 		pad = round(12 * s)
-		text_x = x + pad
+		text_x = x + pad + lead_w
 		title_y = y + round(6 * s) if hint or top_aligned else y + (h - round(16 * s)) // 2
 		max_w = max(round(40 * s), w - (text_x - x) - pad - control_w - round(10 * s))
 		title_colour = alpha_mod(colours.box_text_label, 150) if disabled else colours.box_text
@@ -33116,8 +33345,9 @@ class Over:
 		if key == self.settings_flash_key and self.settings_flash_timer.get() < 1.6:
 			fill = alpha_blend(alpha_mod(accent, 40), base)
 			self.gui.request_frame()
+		classic = self.settings_classic
 		hover = self.coll((x, y, w, h)) and not disabled
-		if hover:
+		if hover and not classic:
 			fill = self.settings_surface(fill, 5)
 		if fill != base:
 			self.ddt.rect((x, y + max(1, round(1 * s)), w, h - max(1, round(1 * s))), fill)
@@ -33125,8 +33355,11 @@ class Over:
 
 		switch_w = round(34 * s)
 		switch_h = round(18 * s)
+		# Classic: a v9-style check square before the label instead of a switch
+		check_lead = round(22 * s) if classic else 0
 		self.settings_row_label(
-			(x, y, w, h), key, title, subtitle, accent, self.settings_is_changed(key, active), restart, disabled, switch_w, flash=False)
+			(x, y, w, h), key, title, subtitle, accent, self.settings_is_changed(key, active), restart, disabled,
+			0 if classic else switch_w, flash=False, lead_w=check_lead)
 
 		self.fields.add((x, y, w, h))
 		if (self.click or click) and self.coll((x, y, w, h)):
@@ -33138,6 +33371,11 @@ class Over:
 			else:
 				function()
 				active = function(1)
+
+		if classic:
+			self.draw_classic_check(x + round(12 * s), y, h, has_hint=bool(subtitle), active=active, disabled=disabled)
+			self.ddt.text_background_colour = base
+			return active
 
 		switch_x = x + w - round(12 * s) - switch_w
 		switch_y = y + (h - switch_h) // 2
@@ -33717,6 +33955,12 @@ class Over:
 		prefs = self.prefs
 		tauon = self.tauon
 		rows.switch(tauon.toggle_notifications, _("Emit track change notifications"))
+		classic = rows.switch(prefs.classic_settings, _("Classic settings window"), _("Tabs with one page at a time"))
+		if classic != prefs.classic_settings:
+			prefs.classic_settings = classic
+			# Changing layout mid-frame: start the new one at its top
+			self.settings_content_scroll = 0
+			gui.request_frame()
 		rows.switch(tauon.toggle_borderless, _("Draw own window decorations"))
 		rows.switch(tauon.toggle_titlebar_line, _("Show playing in titlebar"), disabled=tauon.draw_border)
 		rows.switch(tauon.toggle_rounded_corners, _("Rounded window corners"), disabled=not tauon.draw_border)
@@ -34714,6 +34958,10 @@ class Over:
 			self.render_theme_editor_window()
 			return
 
+		if self.settings_classic:
+			self.render_settings_classic()
+			return
+
 		if inp.key_esc_press:
 			if self.settings_search_box.text:
 				self.settings_search_box.text = ""
@@ -34923,7 +35171,8 @@ class Over:
 		self.settings_baseline = {}
 		self.settings_needs_survey = True
 		self.settings_search_box.text = ""
-		self.settings_text_focus = self.settings_search_box
+		# The classic window has no search box to type into
+		self.settings_text_focus = None if self.settings_classic else self.settings_search_box
 		self.gui.request_frame()
 
 	def render(self) -> None:
@@ -55297,6 +55546,9 @@ def load_prefs(bag: Bag) -> None:
 		"Records which one-time upgrade splash has already been shown.")
 	prefs.use_gamepad = cf.sync_add("bool", "use-gamepad", prefs.use_gamepad, "Use game controller for UI control, restart on change.")
 	prefs.use_tray = cf.sync_add("bool", "use-system-tray", prefs.use_tray)
+	prefs.classic_settings = cf.sync_add(
+		"bool", "classic-settings-window", prefs.classic_settings,
+		"Tabbed settings window showing one page at a time, as before v10.")
 	prefs.force_hide_max_button = cf.sync_add("bool", "hide-maximize-button", prefs.force_hide_max_button)
 	prefs.save_window_position = cf.sync_add(
 		"bool", "restore-window-position", prefs.save_window_position,
