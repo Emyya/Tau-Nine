@@ -30,8 +30,12 @@ import urllib.parse
 from http import HTTPStatus
 
 import requests
-from bs4 import BeautifulSoup
 from unidecode import unidecode
+
+from tauon.t_modules.t_extra import lazy_import
+
+# Only the lyrics scrapers need BeautifulSoup, so load it on first use
+bs4 = lazy_import("bs4")
 
 
 def ovh(
@@ -87,7 +91,7 @@ def _genius_scrape(url: str) -> tuple[str, str]:
 	except Exception:
 		return "", ""
 
-	html = BeautifulSoup(page.text, "html.parser")
+	html = bs4.BeautifulSoup(page.text, "html.parser")
 
 	result = html.find("div", class_="lyrics")
 	if result is not None:

@@ -116,6 +116,12 @@ class Chrome:
 							args=item,
 						),
 					)
+				if not self.services:
+					# The scan runs again each time the submenu is opened
+					menu.add_to_sub(
+						chrome_submenu_index,
+						MenuItem(_("No Chromecasts found"), self.tauon.cast_menu_opened, disable_test=lambda: True),
+					)
 				menu.add_to_sub(
 					chrome_submenu_index,
 					MenuItem(self.tauon.strings.stop_cast, self.end, show_test=lambda x: self.active),

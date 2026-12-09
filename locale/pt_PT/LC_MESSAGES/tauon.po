@@ -7815,3 +7815,6 @@ msgstr "Janela de definições clássica"
 
 msgid "Tabs with one page at a time"
 msgstr "Separadores com uma página de cada vez"
+
+msgid "No Chromecasts found"
+msgstr "Nenhum Chromecast encontrado"

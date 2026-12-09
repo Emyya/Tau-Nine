@@ -22,6 +22,7 @@ TODO(Martin): Rewrite all tuple[int, int, int, int] things into actual ColorWhat
 from __future__ import annotations
 
 import colorsys
+import importlib.util
 import locale
 import logging
 import math
@@ -30,6 +31,7 @@ import random
 import re
 import shlex
 import subprocess
+import sys
 import threading
 import time
 import urllib.parse
@@ -45,11 +47,33 @@ from rapidfuzz import fuzz
 
 if TYPE_CHECKING:
 	from collections.abc import Callable, Iterator
+	from types import ModuleType
 	from typing import IO
 
 	from tauon.t_modules.t_enums import QueueType
 	from tauon.t_modules.t_main import TrackClass
 	from tauon.t_modules.t_tagscan import TrackFile
+
+
+def lazy_import(name: str) -> ModuleType | None:
+	"""Return a module that is only executed on first attribute access, or None if it is not installed.
+
+	Used for optional libraries that only some features need, so they don't slow down startup.
+	"""
+	if name in sys.modules:
+		return sys.modules[name]
+	try:
+		spec = importlib.util.find_spec(name)
+	except (ImportError, ValueError):
+		return None
+	if spec is None or spec.loader is None:
+		return None
+	loader = importlib.util.LazyLoader(spec.loader)
+	spec.loader = loader
+	module = importlib.util.module_from_spec(spec)
+	sys.modules[name] = module
+	loader.exec_module(module)
+	return module
 
 
 @dataclass

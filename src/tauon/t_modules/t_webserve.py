@@ -40,19 +40,12 @@ from tauon.t_modules.t_cast_audio import audio_mime_type
 from tauon.t_modules.t_enums import Backend, PlayingState, StopMode
 from tauon.t_modules.t_extra import Timer
 
-try:
-	from zeroconf import ServiceInfo, Zeroconf
-except ModuleNotFoundError:
-	ServiceInfo = None
-	Zeroconf = None
-except Exception:
-	logging.exception("Failed to import zeroconf, remote API discovery will be disabled.")
-	ServiceInfo = None
-	Zeroconf = None
-
 if TYPE_CHECKING:
 	from collections.abc import Callable
 	from typing import Any
+
+	# zeroconf is slow to import, so RemoteAPIZeroconfPublisher.start() imports it
+	from zeroconf import ServiceInfo, Zeroconf
 
 	from tauon.t_modules.t_main import AlbumArt, GuiVar, PlayerCtl, Prefs, Strings, Tauon, TrackClass
 
@@ -82,8 +75,13 @@ class RemoteAPIZeroconfPublisher:
 		self.service_info: ServiceInfo | None = None
 
 	def start(self) -> None:
-		if Zeroconf is None or ServiceInfo is None:
+		try:
+			from zeroconf import ServiceInfo, Zeroconf
+		except ModuleNotFoundError:
 			logging.info("zeroconf unavailable, skipping remote API discovery registration.")
+			return
+		except Exception:
+			logging.exception("Failed to import zeroconf, remote API discovery will be disabled.")
 			return
 
 		address = get_local_ipv4_address()

@@ -39,6 +39,7 @@ import gettext
 import glob
 import hashlib
 import importlib
+import importlib.util
 import io
 import json
 import locale as py_locale
@@ -100,9 +101,7 @@ import mutagen.oggopus
 import mutagen.oggvorbis
 import requests
 import cairo
-from bs4 import BeautifulSoup
 from PIL import Image, ImageChops, ImageDraw, ImageEnhance, ImageFilter
-from send2trash import send2trash
 from unidecode import unidecode
 
 import tauon_native
@@ -163,6 +162,7 @@ from tauon.t_modules.t_enums import (  # noqa: E402
 	StopMode,
 )
 from tauon.t_modules.t_extra import (  # noqa: E402
+	lazy_import,
 	ColourGenCache,
 	ColourRGBA,
 	FPSCounter,
@@ -392,12 +392,21 @@ except Exception:
 		"Unknown error trying to import opencc, Traditional and Simplified Chinese searches will not be usable interchangeably."
 	)
 
-try:
-	import natsort
-except ModuleNotFoundError:
+# Optional libraries that only some features use are loaded on first use, which
+# keeps them out of startup. lazy_import() returns None when one is missing.
+natsort = lazy_import("natsort")
+if natsort is None:
 	logging.warning("Unable to import natsort, playlists may not sort as intended!")
-except Exception:
-	logging.exception("Unknown error trying to import natsort, playlists may not sort as intended!")
+bs4 = lazy_import("bs4")
+_send2trash = lazy_import("send2trash")
+
+
+def send2trash(path: str) -> None:
+	"""Move a file to the system trash (send2trash is loaded on first use)."""
+	if _send2trash is None:
+		raise ModuleNotFoundError(name="send2trash")
+	_send2trash.send2trash(path)
+
 
 CJK_SEARCH_PATTERN = re.compile(
 	r"[\u4e00-\u9fff\u3400-\u4dbf\u20000-\u2a6df\u2a700-\u2b73f\u2b740-\u2b81f\u2b820-\u2ceaf\uf900-\ufaff\u2f800-\u2fa1f]"
@@ -407,20 +416,14 @@ LRC_TAG_PATTERN = re.compile(r"\[[^\]\n]*\]|<\d+:\d+(?:[.:]\d+)?>")
 # Bump when the persisted search strings change shape; older ones are dropped on load
 SEARCH_CACHE_FORMAT = 2
 
-try:
-	from tauon.t_modules.t_chrome import Chrome
-	logging.debug("Found Chrome(pychromecast) for chromecast support")
-except ModuleNotFoundError as e:
-	logging.debug(f"pychromecast import error: {e}")
+# pychromecast and zeroconf are slow to import, so the Chromecast scan thread
+# imports t_chrome itself; here we only check that they are installed
+chrome_available = importlib.util.find_spec("pychromecast") is not None and importlib.util.find_spec("zeroconf") is not None
+if not chrome_available:
 	logging.warning("Unable to import Chrome(pychromecast), chromecast support will be disabled.")
-except Exception:
-	logging.exception("Unknown error trying to import Chrome(pychromecast), chromecast support will be disabled.")
 
-try:
-	# pyLast needs to be imported AFTER setup_tls(), so we reimport it later.
-	import pylast
-except Exception:
-	logging.exception("pyLast module not found, Last.fm support will be disabled.")
+# pyLast needs to be imported AFTER setup_tls(); main() loads it lazily from there
+pylast = None
 
 if TYPE_CHECKING:
 	from ctypes import CDLL
@@ -441,19 +444,27 @@ if TYPE_CHECKING:
 	from pylast import LastFMNetwork, SessionKeyGenerator
 
 	from tauon.t_modules.t_webserve import ThreadedHTTPServer
+	from tauon.t_modules.t_chrome import Chrome
 
 # Detect platform
 macos: bool = False
 windows: bool = False
-arch: str = platform.machine()
-platform_release: str = platform.release()
-platform_system: str = platform.system()
 win_ver: int = 0
-if platform_system == "Windows":
-	try:
-		win_ver = int(platform_release)
-	except Exception:
-		logging.exception("Failed getting Windows version from platform.release()")
+if sys.platform == "win32":
+	# platform.machine()/release()/system() run a slow WMI query on Windows,
+	# so read the same information straight from the OS
+	# (platform_version comes from kernel32.dll; major/minor would depend on the
+	# executable's compatibility manifest and report Windows 8 without one)
+	_win_major, _win_minor, _win_build = sys.getwindowsversion().platform_version
+	arch: str = os.environ.get("PROCESSOR_ARCHITEW6432") or os.environ.get("PROCESSOR_ARCHITECTURE", "")
+	platform_system: str = "Windows"
+	# Windows 11 still reports itself as 10.0, only the build number tells them apart
+	win_ver = 11 if _win_major == 10 and _win_build >= 22000 else _win_major
+	platform_release: str = str(win_ver)
+else:
+	arch = platform.machine()
+	platform_release = platform.release()
+	platform_system = platform.system()
 
 if sys.platform == "win32":
 	windows = True
@@ -6304,6 +6315,8 @@ class Menu:
 
 		self.sub_number:     int = 0
 		self.sub_active:     int = -1
+		# Called with no arguments when the submenu with that number is opened
+		self.sub_open_callbacks: dict[int, Callable[[], None]] = {}
 		self.sub_y_position: int = 0
 		Menu.instances.append(self)
 
@@ -6430,7 +6443,9 @@ class Menu:
 		self.items.append(None)
 		self._widths_dirty = True
 
-	def add_sub(self, title: str, width: int, show_test=None) -> None:
+	def add_sub(self, title: str, width: int, show_test=None, on_open: Callable[[], None] | None = None) -> None:
+		if on_open is not None:
+			self.sub_open_callbacks[self.sub_number] = on_open
 		self.items.append(MenuItem(title, self.deco, sub_menu_width=width, show_test=show_test, is_sub_menu=True, sub_menu_number=self.sub_number))
 		self.sub_number += 1
 		self.subs.append([])
@@ -6813,7 +6828,11 @@ class Menu:
 							self.sub_active = -1
 					elif self.clicked or springing:
 						self.clicked = False
+						opened = self.sub_active != self.items[i].sub_menu_number
 						self.sub_active = self.items[i].sub_menu_number
+						on_open = self.sub_open_callbacks.get(self.sub_active)
+						if opened and on_open is not None:
+							on_open()
 						self.sub_y_position = y_run
 
 				# Draw tab
@@ -8016,6 +8035,8 @@ class Tauon:
 		self.MenuItem = MenuItem
 
 		self.chrome: Chrome | None = None
+		self.chrome_init_lock = threading.Lock()
+		self.chrome_scanning: bool = False
 		self.chrome_menu: Menu | None = None
 
 		self.tidal: Tidal       = Tidal(self)
@@ -14713,14 +14734,38 @@ class Tauon:
 		return Decorator(line_colour, self.colours.menu_background, None)
 
 	def cast_search2(self) -> None:
+		with self.chrome_init_lock:
+			if self.chrome is None:
+				try:
+					from tauon.t_modules.t_chrome import Chrome
+				except Exception:
+					logging.exception("Unknown error trying to import Chrome(pychromecast), chromecast support will be disabled.")
+					return
+				self.chrome = Chrome(self)
 		self.chrome.rescan()
+
+	def cast_menu_opened(self) -> None:
+		"""Look for Chromecasts when their submenu is opened, rather than at every startup."""
+		if self.chrome_scanning:
+			return
+		self.chrome_scanning = True
+		shooter(self.cast_menu_scan)
+
+	def cast_menu_scan(self) -> None:
+		try:
+			self.cast_search2()
+		except Exception:
+			logging.exception("Failed to scan for Chromecasts")
+		finally:
+			self.chrome_scanning = False
+			self.gui.request_frame()
 
 	def cast_search(self) -> None:
 		if self.chrome_mode:
 			self.pctl.stop()
 			self.chrome.end()
 		else:
-			if not self.chrome:
+			if not chrome_available:
 				self.show_message(_("pychromecast not found"))
 				return
 			self.show_message(_("Searching for Chromecasts…"))
@@ -47807,7 +47852,7 @@ class ArtistInfoBox:
 			if not got_image_path and data[4]:
 				try:
 					r = requests.get(data[4], timeout=10)
-					html = BeautifulSoup(r.text, "html.parser")
+					html = bs4.BeautifulSoup(r.text, "html.parser")
 					tag = html.find("meta", property="og:image")
 					if tag and tag.get("content"):
 						url = tag["content"]
@@ -49049,100 +49094,35 @@ def renderer_name_supports_milkdrop(renderer_name: str | None) -> bool:
 
 milky_ready = True
 milky_error = ""
-try:
-	import OpenGL
-	# Disable error checking as SDL can generate errors we do not otherwise catch, crashing PyOpenGL
-	OpenGL.ERROR_CHECKING = False
-	from OpenGL.GL import (
-		GL_ACTIVE_TEXTURE,
-		GL_BLEND,
-		GL_CLAMP_TO_EDGE,
-		GL_COLOR_ATTACHMENT0,
-		GL_COLOR_BUFFER_BIT,
-		GL_COMPILE_STATUS,
-		GL_CURRENT_PROGRAM,
-		GL_DEPTH_BUFFER_BIT,
-		GL_FRAGMENT_SHADER,
-		GL_FRAMEBUFFER,
-		GL_FRAMEBUFFER_BINDING,
-		GL_FRAMEBUFFER_COMPLETE,
-		GL_LINEAR,
-		GL_LINK_STATUS,
-		GL_PACK_ALIGNMENT,
-		GL_PIXEL_UNPACK_BUFFER,
-		GL_RGBA,
-		GL_TEXTURE0,
-		GL_TEXTURE_2D,
-		GL_TEXTURE_BINDING_2D,
-		GL_TEXTURE_MAG_FILTER,
-		GL_TEXTURE_MIN_FILTER,
-		GL_TEXTURE_WRAP_S,
-		GL_TEXTURE_WRAP_T,
-		GL_TRIANGLES,
-		GL_UNPACK_ALIGNMENT,
-		GL_UNPACK_IMAGE_HEIGHT,
-		GL_UNPACK_LSB_FIRST,
-		GL_UNPACK_ROW_LENGTH,
-		GL_UNPACK_SKIP_IMAGES,
-		GL_UNPACK_SKIP_PIXELS,
-		GL_UNPACK_SKIP_ROWS,
-		GL_UNPACK_SWAP_BYTES,
-		GL_UNSIGNED_BYTE,
-		GL_VERSION,
-		GL_VERTEX_ARRAY_BINDING,
-		GL_VERTEX_SHADER,
-		GL_VIEWPORT,
-		glActiveTexture,
-		glAttachShader,
-		glBindBuffer,
-		glBindFramebuffer,
-		glBindTexture,
-		glBindVertexArray,
-		glCheckFramebufferStatus,
-		glClear,
-		glClearColor,
-		glCompileShader,
-		glCopyTexSubImage2D,
-		glCreateProgram,
-		glCreateShader,
-		glDeleteFramebuffers,
-		glDeleteShader,
-		glDeleteTextures,
-		glDisable,
-		glDrawArrays,
-		glEnable,
-		glFinish,
-		glFlush,
-		glFramebufferTexture2D,
-		glGenFramebuffers,
-		glGenTextures,
-		glGenVertexArrays,
-		glGetIntegerv,
-		glGetProgramInfoLog,
-		glGetProgramiv,
-		glGetShaderInfoLog,
-		glGetShaderiv,
-		glGetString,
-		glGetUniformLocation,
-		glIsEnabled,
-		glLinkProgram,
-		glPixelStorei,
-		glReadPixels,
-		glShaderSource,
-		glTexImage2D,
-		glTexParameteri,
-		glUniform1i,
-		glUseProgram,
-		glViewport,
-	)
-except ModuleNotFoundError:
+# PyOpenGL takes a noticeable part of startup to import and only the Milkdrop
+# visualiser uses it, so only check it exists here and import it on first use
+if importlib.util.find_spec("OpenGL") is None:
 	logging.warning("PyOpenGL not found, Milkdrop visualizer will be disabled")
 	milky_ready = False
 	milky_error = "Optional module PyOpenGL is not installed"
-except Exception:
-	logging.exception("Unknown error importing PyOpenGL, Milkdrop visualizer will be disabled")
-	milky_ready = False
-	milky_error = "PyOpenGL failed to load"
+
+GL = None  # OpenGL.GL once ensure_opengl() has run
+
+
+def ensure_opengl() -> bool:
+	"""Import PyOpenGL the first time Milkdrop needs it."""
+	global GL, milky_ready, milky_error
+	if GL is not None:
+		return True
+	if not milky_ready:
+		return False
+	try:
+		import OpenGL
+		# Disable error checking as SDL can generate errors we do not otherwise catch, crashing PyOpenGL
+		OpenGL.ERROR_CHECKING = False
+		import OpenGL.GL
+	except Exception:
+		logging.exception("Unknown error importing PyOpenGL, Milkdrop visualizer will be disabled")
+		milky_ready = False
+		milky_error = "PyOpenGL failed to load"
+		return False
+	GL = OpenGL.GL
+	return True
 
 
 def in_macos_bundle() -> bool:
@@ -49426,15 +49406,15 @@ class ProjectM:
 		pixel-unpack buffer bound, causing projectM's 256x256 noise upload to
 		read beyond its 256 KiB source buffer inside Mesa.
 		"""
-		glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0)
-		glPixelStorei(GL_UNPACK_ALIGNMENT, 1)
-		glPixelStorei(GL_UNPACK_ROW_LENGTH, 0)
-		glPixelStorei(GL_UNPACK_IMAGE_HEIGHT, 0)
-		glPixelStorei(GL_UNPACK_LSB_FIRST, 0)
-		glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0)
-		glPixelStorei(GL_UNPACK_SKIP_ROWS, 0)
-		glPixelStorei(GL_UNPACK_SKIP_IMAGES, 0)
-		glPixelStorei(GL_UNPACK_SWAP_BYTES, 0)
+		GL.glBindBuffer(GL.GL_PIXEL_UNPACK_BUFFER, 0)
+		GL.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 1)
+		GL.glPixelStorei(GL.GL_UNPACK_ROW_LENGTH, 0)
+		GL.glPixelStorei(GL.GL_UNPACK_IMAGE_HEIGHT, 0)
+		GL.glPixelStorei(GL.GL_UNPACK_LSB_FIRST, 0)
+		GL.glPixelStorei(GL.GL_UNPACK_SKIP_PIXELS, 0)
+		GL.glPixelStorei(GL.GL_UNPACK_SKIP_ROWS, 0)
+		GL.glPixelStorei(GL.GL_UNPACK_SKIP_IMAGES, 0)
+		GL.glPixelStorei(GL.GL_UNPACK_SWAP_BYTES, 0)
 
 	def init(self, width: int = 800, height: int = 600, preset_path=None) -> bool:
 		"""Initialize projectM with basic settings"""
@@ -49636,16 +49616,16 @@ class ProjectM:
 				if self.render_frame_fbo_available:
 					self.lib.projectm_opengl_render_frame_fbo(self.pm_instance, framebuffer)
 				else:
-					saved_fbo = glGetIntegerv(GL_FRAMEBUFFER_BINDING)
-					saved_viewport = glGetIntegerv(GL_VIEWPORT)
+					saved_fbo = GL.glGetIntegerv(GL.GL_FRAMEBUFFER_BINDING)
+					saved_viewport = GL.glGetIntegerv(GL.GL_VIEWPORT)
 					try:
 						if framebuffer is not None:
-							glBindFramebuffer(GL_FRAMEBUFFER, framebuffer)
-						glViewport(0, 0, int(self.tauon.gui.main_art_box[2]), int(self.tauon.gui.main_art_box[3]))
+							GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, framebuffer)
+						GL.glViewport(0, 0, int(self.tauon.gui.main_art_box[2]), int(self.tauon.gui.main_art_box[3]))
 						self.lib.projectm_opengl_render_frame(self.pm_instance)
 					finally:
-						glBindFramebuffer(GL_FRAMEBUFFER, saved_fbo)
-						glViewport(
+						GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, saved_fbo)
+						GL.glViewport(
 							int(saved_viewport[0]),
 							int(saved_viewport[1]),
 							int(saved_viewport[2]),
@@ -49695,7 +49675,7 @@ class Milky:
 		return milky_ready
 
 	def burn(self, target_track: TrackClass) -> None:
-		if not self.ready:
+		if not self.ready or not ensure_opengl():
 			return
 		if self.tauon.milk_fullscreen.active:
 			return  # burn-in is sized to the art box, skip while the full-window view owns the visualiser
@@ -49719,22 +49699,24 @@ class Milky:
 		sdl3.flush_renderer(self.renderer)
 		context = sdl3.gl_get_current_context()
 		sdl3.gl_make_current(self.tauon.t_window, context)
-		saved_fbo = glGetIntegerv(GL_FRAMEBUFFER_BINDING)
+		saved_fbo = GL.glGetIntegerv(GL.GL_FRAMEBUFFER_BINDING)
 
-		glBindFramebuffer(GL_FRAMEBUFFER, self.framebuffer)
+		GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, self.framebuffer)
 		self.projectm.lib.projectm_opengl_burn_texture(self.projectm.pm_instance, self.gl_texture_id, 0, 0, w, h)
 
-		glBindFramebuffer(GL_FRAMEBUFFER, 0)
-		glBindTexture(GL_TEXTURE_2D, 0)
-		glBindFramebuffer(GL_FRAMEBUFFER, saved_fbo)
-		glFlush()
-		glFinish()
+		GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, 0)
+		GL.glBindTexture(GL.GL_TEXTURE_2D, 0)
+		GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, saved_fbo)
+		GL.glFlush()
+		GL.glFinish()
 
 	def render(self, discard: bool = False, fullscreen: bool = False) -> None:
 		if not milky_ready:
 			# PyOpenGL missing, no libprojectM, or non-OpenGL renderer. prefs.milk
 			# can still be set (stale config); rendering would NameError on the
 			# module-level GL imports.
+			return
+		if not ensure_opengl():
 			return
 		if self.projectm.lib_error is True:
 			return
@@ -49773,11 +49755,11 @@ class Milky:
 				sdl3.set_render_target(self.renderer, saved_target)
 				self.projectm.lib_error = True
 				return
-			saved_fbo_init = glGetIntegerv(GL_FRAMEBUFFER_BINDING)
-			glBindFramebuffer(GL_FRAMEBUFFER, 0)
+			saved_fbo_init = GL.glGetIntegerv(GL.GL_FRAMEBUFFER_BINDING)
+			GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, 0)
 			self.projectm.load_library()
 			self.projectm.init()
-			glBindFramebuffer(GL_FRAMEBUFFER, saved_fbo_init)
+			GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, saved_fbo_init)
 			sdl3.set_render_target(self.renderer, saved_target)
 			if self.projectm.lib:
 				self.ready = True
@@ -49799,7 +49781,7 @@ class Milky:
 			return
 
 		sdl3.flush_renderer(self.renderer)
-		saved_fbo = glGetIntegerv(GL_FRAMEBUFFER_BINDING)
+		saved_fbo = GL.glGetIntegerv(GL.GL_FRAMEBUFFER_BINDING)
 
 		if (w, h) != self.loaded_size:
 
@@ -49810,40 +49792,40 @@ class Milky:
 
 			if self.render_texture:
 				sdl3.destroy_texture(self.render_texture)
-				glDeleteTextures(1, [self.gl_texture_id])
-				glDeleteFramebuffers(1, [self.framebuffer])
+				GL.glDeleteTextures(1, [self.gl_texture_id])
+				GL.glDeleteFramebuffers(1, [self.framebuffer])
 			if self.key_render_texture:
 				sdl3.destroy_texture(self.key_render_texture)
-				glDeleteTextures(1, [self.key_texture_id])
-				glDeleteFramebuffers(1, [self.key_framebuffer])
+				GL.glDeleteTextures(1, [self.key_texture_id])
+				GL.glDeleteFramebuffers(1, [self.key_framebuffer])
 				self.key_render_texture = None
 				self.key_texture_id = None
 				self.key_framebuffer = None
 
-			gl_texture_id = glGenTextures(1)
-			glBindTexture(GL_TEXTURE_2D, gl_texture_id)
+			gl_texture_id = GL.glGenTextures(1)
+			GL.glBindTexture(GL.GL_TEXTURE_2D, gl_texture_id)
 			self.gl_texture_id = gl_texture_id
 
-			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
-			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
-			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE)
-			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
+			GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, GL.GL_LINEAR)
+			GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, GL.GL_LINEAR)
+			GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_S, GL.GL_CLAMP_TO_EDGE)
+			GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_T, GL.GL_CLAMP_TO_EDGE)
 
-			glTexImage2D(
-				GL_TEXTURE_2D, 0, GL_RGBA, int(w), int(h), 0, GL_RGBA, GL_UNSIGNED_BYTE, None)
+			GL.glTexImage2D(
+				GL.GL_TEXTURE_2D, 0, GL.GL_RGBA, int(w), int(h), 0, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, None)
 
 			# Step 3: Create framebuffer for rendering
-			self.framebuffer = glGenFramebuffers(1)
-			glBindFramebuffer(GL_FRAMEBUFFER, self.framebuffer)
-			glFramebufferTexture2D(
-				GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, gl_texture_id, 0)
+			self.framebuffer = GL.glGenFramebuffers(1)
+			GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, self.framebuffer)
+			GL.glFramebufferTexture2D(
+				GL.GL_FRAMEBUFFER, GL.GL_COLOR_ATTACHMENT0, GL.GL_TEXTURE_2D, gl_texture_id, 0)
 
 			# Check framebuffer completeness
-			if glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE:
+			if GL.glCheckFramebufferStatus(GL.GL_FRAMEBUFFER) != GL.GL_FRAMEBUFFER_COMPLETE:
 				print("Framebuffer not complete!")
 
-			glBindFramebuffer(GL_FRAMEBUFFER, 0)
-			glBindTexture(GL_TEXTURE_2D, 0)
+			GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, 0)
+			GL.glBindTexture(GL.GL_TEXTURE_2D, 0)
 
 			props = sdl3.create_properties()
 			# Set properties to wrap the OpenGL texture
@@ -49858,19 +49840,19 @@ class Milky:
 
 		if self.projectm.render_frame_fbo_available:
 			sdl3.flush_renderer(self.renderer)
-			glBindFramebuffer(GL_FRAMEBUFFER, self.framebuffer)
+			GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, self.framebuffer)
 			self.projectm.render_frame(self.framebuffer)
 		else:
 			current_target = sdl3.get_render_target(self.renderer)
 			sdl3.set_render_target(self.renderer, None)
 			sdl3.flush_renderer(self.renderer)
-			glBindFramebuffer(GL_FRAMEBUFFER, 0)
+			GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, 0)
 			self.projectm.render_frame()
-			glBindTexture(GL_TEXTURE_2D, self.gl_texture_id)
-			glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, int(w), int(h))
-			glBindTexture(GL_TEXTURE_2D, 0)
-			glClearColor(0.0, 0.0, 0.0, 0.0)
-			glClear(GL_COLOR_BUFFER_BIT)
+			GL.glBindTexture(GL.GL_TEXTURE_2D, self.gl_texture_id)
+			GL.glCopyTexSubImage2D(GL.GL_TEXTURE_2D, 0, 0, 0, 0, 0, int(w), int(h))
+			GL.glBindTexture(GL.GL_TEXTURE_2D, 0)
+			GL.glClearColor(0.0, 0.0, 0.0, 0.0)
+			GL.glClear(GL.GL_COLOR_BUFFER_BIT)
 			sdl3.set_render_target(self.renderer, current_target)
 
 		# Cut Out: run the key shader over the fresh frame. It samples the
@@ -49883,9 +49865,9 @@ class Milky:
 		if not discard:
 			self._last_keyed = keyed  # remembered so a paused re-blit picks the right texture
 
-		glBindFramebuffer(GL_FRAMEBUFFER, saved_fbo)
-		glFlush()
-		glFinish()
+		GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, saved_fbo)
+		GL.glFlush()
+		GL.glFinish()
 		if not discard:
 			self._blit(srect)
 		self.fps.tick()
@@ -49957,37 +49939,37 @@ class Milky:
 
 			pm.make_own_context_current()
 			if self.gl_texture_id:
-				glDeleteTextures(1, [self.gl_texture_id])
-				glDeleteFramebuffers(1, [self.framebuffer])
+				GL.glDeleteTextures(1, [self.gl_texture_id])
+				GL.glDeleteFramebuffers(1, [self.framebuffer])
 
-			self.gl_texture_id = glGenTextures(1)
-			glBindTexture(GL_TEXTURE_2D, self.gl_texture_id)
-			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
-			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
-			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE)
-			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
-			glTexImage2D(
-				GL_TEXTURE_2D, 0, GL_RGBA, int(w), int(h), 0, GL_RGBA, GL_UNSIGNED_BYTE, None)
+			self.gl_texture_id = GL.glGenTextures(1)
+			GL.glBindTexture(GL.GL_TEXTURE_2D, self.gl_texture_id)
+			GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, GL.GL_LINEAR)
+			GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, GL.GL_LINEAR)
+			GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_S, GL.GL_CLAMP_TO_EDGE)
+			GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_T, GL.GL_CLAMP_TO_EDGE)
+			GL.glTexImage2D(
+				GL.GL_TEXTURE_2D, 0, GL.GL_RGBA, int(w), int(h), 0, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, None)
 
-			self.framebuffer = glGenFramebuffers(1)
-			glBindFramebuffer(GL_FRAMEBUFFER, self.framebuffer)
-			glFramebufferTexture2D(
-				GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, self.gl_texture_id, 0)
-			if glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE:
+			self.framebuffer = GL.glGenFramebuffers(1)
+			GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, self.framebuffer)
+			GL.glFramebufferTexture2D(
+				GL.GL_FRAMEBUFFER, GL.GL_COLOR_ATTACHMENT0, GL.GL_TEXTURE_2D, self.gl_texture_id, 0)
+			if GL.glCheckFramebufferStatus(GL.GL_FRAMEBUFFER) != GL.GL_FRAMEBUFFER_COMPLETE:
 				logging.error("projectM framebuffer not complete")
-			glBindFramebuffer(GL_FRAMEBUFFER, 0)
-			glBindTexture(GL_TEXTURE_2D, 0)
+			GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, 0)
+			GL.glBindTexture(GL.GL_TEXTURE_2D, 0)
 		else:
 			pm.make_own_context_current()
 
 		try:
 			pm.render_frame(self.framebuffer)
 
-			glBindFramebuffer(GL_FRAMEBUFFER, self.framebuffer)
-			glPixelStorei(GL_PACK_ALIGNMENT, 1)
-			glReadPixels(0, 0, int(w), int(h), GL_RGBA, GL_UNSIGNED_BYTE, self.readback_buffer)
-			glBindFramebuffer(GL_FRAMEBUFFER, 0)
-			glFlush()
+			GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, self.framebuffer)
+			GL.glPixelStorei(GL.GL_PACK_ALIGNMENT, 1)
+			GL.glReadPixels(0, 0, int(w), int(h), GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, self.readback_buffer)
+			GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, 0)
+			GL.glFlush()
 		finally:
 			pm.restore_renderer_context()
 
@@ -50033,23 +50015,23 @@ class Milky:
 		if self.key_program is not None:
 			return True
 		try:
-			program = glCreateProgram()
-			for source, kind in ((self.KEY_VERTEX_SRC, GL_VERTEX_SHADER), (self.KEY_FRAGMENT_SRC, GL_FRAGMENT_SHADER)):
-				shader = glCreateShader(kind)
-				glShaderSource(shader, source)
-				glCompileShader(shader)
-				if not glGetShaderiv(shader, GL_COMPILE_STATUS):
-					raise RuntimeError(f"Shader compile failed: {glGetShaderInfoLog(shader)}")
-				glAttachShader(program, shader)
-				glDeleteShader(shader)
-			glLinkProgram(program)
-			if not glGetProgramiv(program, GL_LINK_STATUS):
-				raise RuntimeError(f"Shader link failed: {glGetProgramInfoLog(program)}")
+			program = GL.glCreateProgram()
+			for source, kind in ((self.KEY_VERTEX_SRC, GL.GL_VERTEX_SHADER), (self.KEY_FRAGMENT_SRC, GL.GL_FRAGMENT_SHADER)):
+				shader = GL.glCreateShader(kind)
+				GL.glShaderSource(shader, source)
+				GL.glCompileShader(shader)
+				if not GL.glGetShaderiv(shader, GL.GL_COMPILE_STATUS):
+					raise RuntimeError(f"Shader compile failed: {GL.glGetShaderInfoLog(shader)}")
+				GL.glAttachShader(program, shader)
+				GL.glDeleteShader(shader)
+			GL.glLinkProgram(program)
+			if not GL.glGetProgramiv(program, GL.GL_LINK_STATUS):
+				raise RuntimeError(f"Shader link failed: {GL.glGetProgramInfoLog(program)}")
 			# Core profiles require a bound VAO to draw, even with no attributes
-			self.key_vao = glGenVertexArrays(1)
-			glUseProgram(program)
-			glUniform1i(glGetUniformLocation(program, "tex"), 0)
-			glUseProgram(0)
+			self.key_vao = GL.glGenVertexArrays(1)
+			GL.glUseProgram(program)
+			GL.glUniform1i(GL.glGetUniformLocation(program, "tex"), 0)
+			GL.glUseProgram(0)
 			self.key_program = program
 			return True
 		except Exception:
@@ -50063,21 +50045,21 @@ class Milky:
 		if self.key_render_texture:
 			return True
 		try:
-			self.key_texture_id = glGenTextures(1)
-			glBindTexture(GL_TEXTURE_2D, self.key_texture_id)
-			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
-			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
-			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE)
-			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
-			glTexImage2D(
-				GL_TEXTURE_2D, 0, GL_RGBA, int(w), int(h), 0, GL_RGBA, GL_UNSIGNED_BYTE, None)
-			self.key_framebuffer = glGenFramebuffers(1)
-			glBindFramebuffer(GL_FRAMEBUFFER, self.key_framebuffer)
-			glFramebufferTexture2D(
-				GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, self.key_texture_id, 0)
-			complete = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE
-			glBindFramebuffer(GL_FRAMEBUFFER, 0)
-			glBindTexture(GL_TEXTURE_2D, 0)
+			self.key_texture_id = GL.glGenTextures(1)
+			GL.glBindTexture(GL.GL_TEXTURE_2D, self.key_texture_id)
+			GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, GL.GL_LINEAR)
+			GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, GL.GL_LINEAR)
+			GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_S, GL.GL_CLAMP_TO_EDGE)
+			GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_T, GL.GL_CLAMP_TO_EDGE)
+			GL.glTexImage2D(
+				GL.GL_TEXTURE_2D, 0, GL.GL_RGBA, int(w), int(h), 0, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, None)
+			self.key_framebuffer = GL.glGenFramebuffers(1)
+			GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, self.key_framebuffer)
+			GL.glFramebufferTexture2D(
+				GL.GL_FRAMEBUFFER, GL.GL_COLOR_ATTACHMENT0, GL.GL_TEXTURE_2D, self.key_texture_id, 0)
+			complete = GL.glCheckFramebufferStatus(GL.GL_FRAMEBUFFER) == GL.GL_FRAMEBUFFER_COMPLETE
+			GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, 0)
+			GL.glBindTexture(GL.GL_TEXTURE_2D, 0)
 			if not complete:
 				raise RuntimeError("Key framebuffer not complete")
 
@@ -50100,33 +50082,33 @@ class Milky:
 		other touched GL state is saved and restored here."""
 		if not self._init_key_program() or not self._ensure_key_target(w, h):
 			return False
-		saved_viewport = glGetIntegerv(GL_VIEWPORT)
-		saved_program = glGetIntegerv(GL_CURRENT_PROGRAM)
-		saved_vao = glGetIntegerv(GL_VERTEX_ARRAY_BINDING)
-		saved_active = glGetIntegerv(GL_ACTIVE_TEXTURE)
-		blend_was_on = glIsEnabled(GL_BLEND)
+		saved_viewport = GL.glGetIntegerv(GL.GL_VIEWPORT)
+		saved_program = GL.glGetIntegerv(GL.GL_CURRENT_PROGRAM)
+		saved_vao = GL.glGetIntegerv(GL.GL_VERTEX_ARRAY_BINDING)
+		saved_active = GL.glGetIntegerv(GL.GL_ACTIVE_TEXTURE)
+		blend_was_on = GL.glIsEnabled(GL.GL_BLEND)
 		try:
-			glBindFramebuffer(GL_FRAMEBUFFER, self.key_framebuffer)
-			glViewport(0, 0, int(w), int(h))
-			glDisable(GL_BLEND)
-			glUseProgram(self.key_program)
-			glBindVertexArray(self.key_vao)
-			glActiveTexture(GL_TEXTURE0)
-			glBindTexture(GL_TEXTURE_2D, self.gl_texture_id)
-			glDrawArrays(GL_TRIANGLES, 0, 3)
-			glBindTexture(GL_TEXTURE_2D, 0)
+			GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, self.key_framebuffer)
+			GL.glViewport(0, 0, int(w), int(h))
+			GL.glDisable(GL.GL_BLEND)
+			GL.glUseProgram(self.key_program)
+			GL.glBindVertexArray(self.key_vao)
+			GL.glActiveTexture(GL.GL_TEXTURE0)
+			GL.glBindTexture(GL.GL_TEXTURE_2D, self.gl_texture_id)
+			GL.glDrawArrays(GL.GL_TRIANGLES, 0, 3)
+			GL.glBindTexture(GL.GL_TEXTURE_2D, 0)
 			return True
 		except Exception:
 			logging.exception("Milkdrop key pass failed, using blend-mode fallback")
 			self.key_failed = True
 			return False
 		finally:
-			glBindVertexArray(int(saved_vao))
-			glUseProgram(int(saved_program))
-			glActiveTexture(int(saved_active))
+			GL.glBindVertexArray(int(saved_vao))
+			GL.glUseProgram(int(saved_program))
+			GL.glActiveTexture(int(saved_active))
 			if blend_was_on:
-				glEnable(GL_BLEND)
-			glViewport(
+				GL.glEnable(GL.GL_BLEND)
+			GL.glViewport(
 				int(saved_viewport[0]),
 				int(saved_viewport[1]),
 				int(saved_viewport[2]),
@@ -57492,10 +57474,12 @@ def main(holder: Holder) -> None:
 			milky_error = "SDL renderer is not OpenGL"
 
 	tls_context = setup_tls()
-	last_fm_enable = is_module_loaded("pylast")
-	if last_fm_enable:
-		# pyLast needs to be reimported after setup_tls().
-		importlib.reload(pylast)
+	global pylast
+	# Executed on first use, which is always after setup_tls()
+	pylast = lazy_import("pylast")
+	last_fm_enable = pylast is not None
+	if not last_fm_enable:
+		logging.warning("pyLast module not found, Last.fm support will be disabled.")
 
 	discord_allow = is_module_loaded("pypresence", "ActivityType")
 	#ctypes = sys.modules.get("ctypes")  # Fetch from loaded modules
@@ -59012,9 +58996,6 @@ def main(holder: Holder) -> None:
 	if prefs.backend != Backend.PHAZOR:
 		prefs.backend = Backend.PHAZOR
 
-	chrome_loaded = is_module_loaded("tauon.t_modules.t_chrome", "Chrome")
-	if chrome_loaded:
-		tauon.chrome = Chrome(tauon)
 
 	if not macos and not tauon.windows:
 		try:
@@ -60118,9 +60099,13 @@ def main(holder: Holder) -> None:
 	x_menu.add_to_sub(0, MenuItem(_("Find Incomplete Albums"), tauon.find_incomplete))
 	x_menu.add_to_sub(0, MenuItem(_("Mark Missing as Found"), pctl.reset_missing_flags, show_test=inp.test_shift))
 
-	if tauon.chrome:
-		x_menu.add_sub(_("Chromecast…"), 220)
-		shooter(tauon.cast_search2)
+	if chrome_available:
+		x_menu.add_sub(_("Chromecast…"), 220, on_open=tauon.cast_menu_opened)
+		# Replaced by the devices found once the submenu is opened
+		x_menu.add_to_sub(
+			len(x_menu.subs) - 1,
+			MenuItem(_("Searching for Chromecasts…"), tauon.cast_menu_opened, disable_test=lambda: True),
+		)
 
 	tauon.chrome_menu = x_menu
 

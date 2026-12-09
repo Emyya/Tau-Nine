@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import logging
 import os
@@ -11,19 +12,21 @@ from typing import TYPE_CHECKING
 
 from tauon.t_modules.t_db_state import allocate_track_id
 
+# tidalapi is slow to import, so it is only loaded by the methods that use it
 allow_tidal = False
 try:
-	from tidalapi.media import Quality, Track
-	from tidalapi.session import Session
-	from tidalapi.user import Favorites
-
-	allow_tidal = True
+	allow_tidal = importlib.util.find_spec("tidalapi") is not None
+	if not allow_tidal:
+		logging.warning("Unable to import tidalapi, Tidal support will be disabled.")
 except ModuleNotFoundError:
 	logging.warning("Unable to import tidalapi, Tidal support will be disabled.")
 except Exception:
 	logging.exception("Tidalapi not found")
 
 if TYPE_CHECKING:
+	from tidalapi.media import Track
+	from tidalapi.session import Session
+
 	from tauon.t_modules.t_main import Tauon, TrackClass
 
 
@@ -45,6 +48,8 @@ class Tidal:
 		if not allow_tidal:
 			self.tauon.show_message(_("Tidalapi package not loaded"))
 			return
+		from tidalapi.session import Session
+
 		logging.info("LOGIN 1")
 		session = Session()
 		# session.config.pkce_uri_redirect = f"http://localhost:7811/tidalredir"
@@ -68,6 +73,8 @@ class Tidal:
 		if not allow_tidal:
 			self.tauon.show_message(_("Tidalapi package not loaded"))
 			return
+		from tidalapi.session import Session
+
 		if not self.session and os.path.isfile(self.save_path):
 			with open(self.save_path) as f:
 				session_data = json.load(f)
@@ -115,6 +122,7 @@ class Tidal:
 		if not self.session:
 			logging.info("Tidal: not logged in")
 			return None
+		from tidalapi.media import Quality
 
 		if self.tauon.prefs.tidal_quality == 2:
 			logging.info("TRY 24 bit flac")
@@ -226,6 +234,7 @@ class Tidal:
 		self.try_load()
 		if not self.session:
 			return []
+		from tidalapi.user import Favorites
 		self.build_cache()
 
 		try:
@@ -252,6 +261,7 @@ class Tidal:
 		self.try_load()
 		if not self.session:
 			return []
+		from tidalapi.user import Favorites
 		self.build_cache()
 
 		try:

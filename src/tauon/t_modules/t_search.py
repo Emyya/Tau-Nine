@@ -21,7 +21,11 @@ import logging
 from typing import TYPE_CHECKING
 
 import requests
-from bs4 import BeautifulSoup
+
+from tauon.t_modules.t_extra import lazy_import
+
+# Only the Bandcamp search needs BeautifulSoup, so load it on first use
+bs4 = lazy_import("bs4")
 
 if TYPE_CHECKING:
 	from collections.abc import Callable
@@ -31,7 +35,7 @@ def bandcamp_search(artist: str, callback: Callable[[str | None], None] | None =
 	"""Search Bandcamp for the artist and return their URL"""
 	try:
 		page = requests.get(f"https://bandcamp.com/search?q={artist}", timeout=10)
-		html = BeautifulSoup(page.text, "html.parser")
+		html = bs4.BeautifulSoup(page.text, "html.parser")
 		results = html.find_all("div", {"class": "result-info"})
 		for result in results:
 			children = result.find_all("div")
