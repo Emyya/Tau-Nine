@@ -8524,3 +8524,6 @@ msgstr "Separadores com uma página de cada vez"
 
 msgid "No Chromecasts found"
 msgstr "Nenhum Chromecast encontrado"
+
+msgid "Upload to atm.rip"
+msgstr "Enviar para atm.rip"

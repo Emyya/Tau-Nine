@@ -246,6 +246,7 @@ from tauon.t_modules.t_extra import (  # noqa: E402
 from tauon.t_modules.t_window_state import WINDOW_STATE_FILENAME, WindowState, serialize_window_state
 from tauon.t_modules.t_guitar_chords import GuitarChords  # noqa: E402
 from tauon.t_modules.t_jellyfin import Jellyfin
+from tauon.t_modules.t_atmrip import AtmRipCache  # noqa: E402
 from tauon.t_modules.t_litterbox import LitterboxCache, get_uploaded_art_url  # noqa: E402
 from tauon.t_modules.t_locale import get_translation_languages  # noqa: E402
 from tauon.t_modules.t_lyrics import (  # noqa: E402
@@ -7890,6 +7891,7 @@ class Tauon:
 		self.style_overlay:                     StyleOverlay = StyleOverlay(tauon=self)
 		self.album_art_gen:                         AlbumArt = self.style_overlay.album_art_gen
 		self.litterbox:                      LitterboxCache = LitterboxCache(self.user_directory)
+		self.atmrip:                           AtmRipCache = AtmRipCache(self.user_directory)
 		self.tool_tip:                               ToolTip = ToolTip(tauon=self)
 		self.tool_tip2:                              ToolTip = ToolTip(tauon=self)
 		self.columns_tool_tip:                      ToolTip3 = ToolTip3(tauon=self)
@@ -21544,6 +21546,7 @@ class Tauon:
 
 			# Uploaded art links, so we know when they expire across restarts
 			self.litterbox.save()
+			self.atmrip.save()
 
 			save_prefs(bag=self.bag)
 
@@ -30053,6 +30056,18 @@ class SettingsRows:
 			self.row(self.row_h(hint)), function, title, hint, self.accent,
 			disabled=disabled, disabled_click=disabled_click, restart=restart, keywords=keywords)
 
+	def switch_pair(
+		self,
+		left: tuple[bool, str],
+		right: tuple[bool, str],
+	) -> tuple[bool, bool]:
+		"""Two related switches side by side on one row."""
+		x, y, w, h = self.row(self.row_h())
+		half = w // 2
+		a = self.over.settings_switch_row((x, y, half, h), left[0], left[1], "", self.accent)
+		b = self.over.settings_switch_row((x + half, y, w - half, h), right[0], right[1], "", self.accent)
+		return a, b
+
 	def segmented(
 		self,
 		title: str,
@@ -32982,6 +32997,7 @@ class Over:
 			_("Last.fm link button"): "discord rich presence lastfm last.fm button link",
 			_("Tauon website button"): "discord rich presence website button link",
 			_("Keep idle"): "discord rich presence idle paused status",
+			_("Upload to atm.rip"): "discord rich presence cover art image upload atm.rip atmrip",
 			_("Upload to catbox.moe"): "discord rich presence cover art image upload catbox litterbox",
 			_("Auto-search lyrics"): "lyrics search fetch automatic download words karaoke",
 			_("Search within lyrics"): "lyrics global search find words slow lag performance",
@@ -34634,7 +34650,10 @@ class Over:
 		prefs.discord_lastfm_button = rows.switch(prefs.discord_lastfm_button, _("Last.fm link button"))
 		prefs.discord_show_tauon_button = rows.switch(prefs.discord_show_tauon_button, _("Tauon website button"))
 		prefs.discord_keep_idle = rows.switch(prefs.discord_keep_idle, _("Keep idle"))
-		prefs.discord_litterbox_upload = rows.switch(prefs.discord_litterbox_upload, _("Upload to catbox.moe"))
+		prefs.discord_litterbox_upload, prefs.discord_atmrip_upload = rows.switch_pair(
+			(prefs.discord_litterbox_upload, _("Upload to catbox.moe")),
+			(prefs.discord_atmrip_upload, _("Upload to atm.rip")),
+		)
 
 	def settings_body_lyrics(self, rows: SettingsRows) -> None:
 		prefs = self.prefs
@@ -55108,6 +55127,7 @@ def save_prefs(bag: Bag) -> None:
 	cf.update_value("discord-lastfm-button",        prefs.discord_lastfm_button)
 	cf.update_value("discord-show-tauon-button",    prefs.discord_show_tauon_button)
 	cf.update_value("discord-keep-idle",            prefs.discord_keep_idle)
+	cf.update_value("discord-atmrip-upload",        prefs.discord_atmrip_upload)
 	cf.update_value("discord-litterbox-upload",     prefs.discord_litterbox_upload)
 	cf.update_value("auto-search-lyrics", prefs.auto_lyrics)
 	cf.update_value("search-lyrics", prefs.search_lyrics)
@@ -55573,6 +55593,9 @@ def load_prefs(bag: Bag) -> None:
 	prefs.discord_keep_idle = cf.sync_add(
 		"bool", "discord-keep-idle", prefs.discord_keep_idle,
 		"Keep Discord rich presence visible while playback is idle")
+	prefs.discord_atmrip_upload = cf.sync_add(
+		"bool", "discord-atmrip-upload", prefs.discord_atmrip_upload,
+		"Upload local album art to atm.rip (1 day expiry) for Discord rich presence")
 	prefs.discord_litterbox_upload = cf.sync_add(
 		"bool", "discord-litterbox-upload", prefs.discord_litterbox_upload,
 		"Upload local album art to litterbox.catbox.moe (3 day expiry) for Discord rich presence")
@@ -58841,6 +58864,7 @@ def main(holder: Holder) -> None:
 
 	# Drops links that expired while closed, so they re-upload on demand
 	tauon.litterbox.load()
+	tauon.atmrip.load()
 
 	# Retry scrobbles left unsent last session
 	tauon.lfm_scrobbler.queue.load()

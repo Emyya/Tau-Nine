@@ -13,7 +13,8 @@ from typing import Optional
 
 import requests
 
-from tauon.t_modules.t_litterbox import get_uploaded_art_url
+from tauon.t_modules.t_atmrip import get_uploaded_art_url as get_atmrip_art_url
+from tauon.t_modules.t_litterbox import get_uploaded_art_url as get_litterbox_art_url
 
 try:
     from pypresence import ActivityType, Presence, StatusDisplayType
@@ -251,6 +252,7 @@ def discord_loop_entrypoint(main) -> None:
                 prefs.discord_lastfm_button,
                 prefs.discord_show_tauon_button,
                 prefs.discord_keep_idle,
+                prefs.discord_atmrip_upload,
                 prefs.discord_litterbox_upload,
             )
             force_update = prefs_sig != last_prefs_sig
@@ -452,9 +454,14 @@ def discord_loop_entrypoint(main) -> None:
                         url = None
                         # None whenever the art isn't ours to publish or the
                         # upload budget is spent, so CAA below is the fallback
-                        if prefs.discord_litterbox_upload:
+                        if prefs.discord_atmrip_upload:
                             try:
-                                url = get_uploaded_art_url(main, tr)
+                                url = get_atmrip_art_url(main, tr)
+                            except Exception:
+                                logging.exception("Discord art upload to atm.rip failed")
+                        if not url and prefs.discord_litterbox_upload:
+                            try:
+                                url = get_litterbox_art_url(main, tr)
                             except Exception:
                                 logging.exception("Discord art upload failed")
                         if not url:
@@ -489,9 +496,15 @@ def discord_loop_entrypoint(main) -> None:
 
                 buttons: list[dict] = []
                 if prefs.discord_lastfm_button:
-                    lfm_url = resolve_lastfm_button_url_async(main, tr.artist, tr.title)
-                    if lfm_url:
-                        buttons.append({"label": "🔎 Track Info", "url": lfm_url})
+                    lfm_user = (prefs.last_fm_username or "").strip() if prefs.last_fm_token else ""
+                    if lfm_user:
+                        # A linked account gets its profile, which shows what is playing now
+                        lfm_url = "https://www.last.fm/user/" + urllib.parse.quote(lfm_user, safe="")
+                        buttons.append({"label": "👤 View Last.fm Profile", "url": lfm_url})
+                    else:
+                        lfm_url = resolve_lastfm_button_url_async(main, tr.artist, tr.title)
+                        if lfm_url:
+                            buttons.append({"label": "🔎 Track Info", "url": lfm_url})
                 if prefs.discord_show_tauon_button:
                     buttons.append({"label": "🌐 Tauon", "url": "https://tauonmusicbox.rocks/"})
 
