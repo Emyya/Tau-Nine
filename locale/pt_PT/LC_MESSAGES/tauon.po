@@ -5934,7 +5934,7 @@ msgstr "Texto central do título"
 
 #: src/tauon/t_modules/t_main.py:56787 src/tauon/t_modules/t_main.py:56806
 msgid "Single click to play"
-msgstr "Um clique para jogar"
+msgstr "Um clique para reproduzir"
 
 #: src/tauon/t_modules/t_main.py:56793 src/tauon/t_modules/t_main.py:56808
 msgid "Scroll by row"

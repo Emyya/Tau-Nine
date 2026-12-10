@@ -32870,6 +32870,7 @@ class Over:
 				SettingsSection("window", _("Window"), self.settings_body_window),
 				SettingsSection("tray", _("Tray"), self.settings_body_tray),
 				SettingsSection("layouts", _("Layouts"), self.settings_body_layouts),
+				SettingsSection("gallery", _("Gallery"), self.settings_body_gallery),
 				SettingsSection("elsewhere", _("In context menus"), self.settings_body_elsewhere),
 			]),
 			SettingsGroup("library", _("Library"), ColourRGBA(255, 148, 102, 255), [
@@ -32997,6 +32998,9 @@ class Over:
 			_("Last.fm link button"): "discord rich presence lastfm last.fm button link",
 			_("Tauon website button"): "discord rich presence website button link",
 			_("Keep idle"): "discord rich presence idle paused status",
+			_("Single click to play"): "gallery album grid click play",
+			_("Combine multi-discs"): "gallery album multi disc cd combine merge",
+			_("Show titles"): "gallery album grid titles names text",
 			_("Upload to atm.rip"): "discord rich presence cover art image upload atm.rip atmrip",
 			_("Upload to catbox.moe"): "discord rich presence cover art image upload catbox litterbox",
 			_("Auto-search lyrics"): "lyrics search fetch automatic download words karaoke",
@@ -33060,7 +33064,7 @@ class Over:
 			(_("Tracklist"), [("library", "playlists"), ("library", "artists")]),
 			(_("Theme"), [("appearance", "theme")]),
 			(_("Window"), [("appearance", "window"), ("appearance", "tray"), ("appearance", "layouts")]),
-			(_("View"), [("appearance", "elsewhere")]),
+			(_("View"), [("appearance", "gallery"), ("appearance", "elsewhere")]),
 			(_("Transcode"), [("library", "transcode"), ("library", "sync")]),
 			(_("Lyrics"), [("library", "lyrics")]),
 			(_("Accounts"), [
@@ -34138,6 +34142,13 @@ class Over:
 					lambda ref=ref: self.request_delete_layout(ref),
 					accent=accent, icon=gui.delete_icon, tooltip=_("Delete"))
 		rows.action(_("Layout cycling order"), ((_("New Empty Slot"), custom.add_slot, False),))
+
+	def settings_body_gallery(self, rows: SettingsRows) -> None:
+		# The v9 View page options, also in the gallery's right-click menu
+		tauon = self.tauon
+		rows.switch(tauon.toggle_gallery_click, _("Single click to play"))
+		rows.switch(tauon.toggle_gallery_combine, _("Combine multi-discs"))
+		rows.switch(tauon.toggle_galler_text, _("Show titles"))
 
 	def settings_body_elsewhere(self, rows: SettingsRows) -> None:
 		rows.pointer(_("Gallery thumbnail size and titles"), _("Right-click the gallery"), "album grid covers bigger smaller")
